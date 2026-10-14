@@ -24,6 +24,13 @@
 
         .card:hover {
             transform: scale(1.05);
+        }
+
+        /* stretched-link 위에서도 클릭되도록 */
+        .tts-btn {
+            position: relative;
+            z-index: 2;
+        }
     </style>
 </head>
 
@@ -41,6 +48,7 @@
                         <h5 class="card-title">전기밥솥</h5>
                         <h6 class="card-subtitle mb-2 text-muted">5만원</h6>
                         <p class="card-text">한 번 밖에 안쓴 전기밥솥 팝니다. 부모님이 독립 할 때 주신 거에요!</p>
+                        <button type="button" class="btn btn-sm btn-outline-dark tts-btn">🔊 듣기</button>
                         <a href="https://spartacodingclub.kr/" class="card-link stretched-link" target="_blank"></a>
                     </div>
                 </div>
@@ -52,6 +60,7 @@
                         <h5 class="card-title">의자</h5>
                         <h6 class="card-subtitle mb-2 text-muted">1만원</h6>
                         <p class="card-text">사무실에서 사용한 의자 팝니다. 조절 가능한 팔걸이가 달려있어요.</p>
+                        <button type="button" class="btn btn-sm btn-outline-dark tts-btn">🔊 듣기</button>
                         <a href="https://spartacodingclub.kr/" class="card-link stretched-link" target="_blank"></a>
                     </div>
                 </div>
@@ -63,6 +72,7 @@
                         <h5 class="card-title">노트북</h5>
                         <h6 class="card-subtitle mb-2 text-muted">30만원</h6>
                         <p class="card-text">삼성 노트북 판매합니다. 사용기간은 1년 정도이며, 상태는 깨끗합니다.</p>
+                        <button type="button" class="btn btn-sm btn-outline-dark tts-btn">🔊 듣기</button>
                         <a href="https://spartacodingclub.kr/" class="card-link stretched-link" target="_blank"></a>
                     </div>
                 </div>
@@ -74,6 +84,7 @@
                         <h5 class="card-title">부케</h5>
                         <h6 class="card-subtitle mb-2 text-muted">1만원</h6>
                         <p class="card-text">부케 판매합니다. 사용기간은 하루이며, 상태는 깨끗합니다.</p>
+                        <button type="button" class="btn btn-sm btn-outline-dark tts-btn">🔊 듣기</button>
                         <a href="https://spartacodingclub.kr/" class="card-link stretched-link" target="_blank"></a>
                     </div>
                 </div>
@@ -81,6 +92,40 @@
         </div>
     </div>
 
+    <script>
+        // Fish Audio (S2.1 Pro Free) 로 상품 설명 읽어주기 — server.js 의 /api/tts 사용
+        let currentAudio = null;
+
+        document.querySelectorAll(".tts-btn").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+                const body = btn.closest(".card-body");
+                const text = [".card-title", ".card-subtitle", ".card-text"]
+                    .map((sel) => body.querySelector(sel).textContent.trim())
+                    .join(". ");
+
+                if (currentAudio) currentAudio.pause();
+                btn.disabled = true;
+                btn.textContent = "⏳ 생성 중...";
+                try {
+                    const res = await fetch("/api/tts", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ text }),
+                    });
+                    if (!res.ok) throw new Error((await res.json()).error);
+                    const url = URL.createObjectURL(await res.blob());
+                    currentAudio = new Audio(url);
+                    currentAudio.addEventListener("ended", () => URL.revokeObjectURL(url));
+                    await currentAudio.play();
+                } catch (err) {
+                    alert("음성 생성 실패: " + err.message);
+                } finally {
+                    btn.disabled = false;
+                    btn.textContent = "🔊 듣기";
+                }
+            });
+        });
+    </script>
 </body>
 
 </html>
