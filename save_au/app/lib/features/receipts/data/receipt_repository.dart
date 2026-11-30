@@ -27,7 +27,7 @@ class ReceiptRepository {
   final SupabaseClient _client;
 
   static const allowedMime = {'image/jpeg', 'image/png', 'application/pdf'};
-  static const maxBytes = 10 * 1024 * 1024;
+  static const maxBytes = 3 * 1024 * 1024;
 
   Future<UploadTicket> uploadReceiptFile(File file, {String? householdId}) async {
     final bytes = await file.readAsBytes();
@@ -35,7 +35,7 @@ class ReceiptRepository {
     if (mime == null || !allowedMime.contains(mime)) {
       throw ArgumentError('Unsupported file type: $mime');
     }
-    if (bytes.length > maxBytes) throw ArgumentError('File is larger than 10 MB.');
+    if (bytes.length > maxBytes) throw ArgumentError('File is larger than 3 MB.');
 
     final res = await _client.functions.invoke('receipt-upload', body: {
       'household_id': householdId,

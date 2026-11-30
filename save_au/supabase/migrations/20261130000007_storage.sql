@@ -1,7 +1,7 @@
 -- SAVE AU 007: private receipts bucket (path: {user_id}/{receipt_id}/{file})
 
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-values ('receipts', 'receipts', false, 10485760,
+values ('receipts', 'receipts', false, 3145728,
   array['image/jpeg', 'image/png', 'application/pdf'])
 on conflict (id) do nothing;
 

@@ -43,7 +43,7 @@ class _ReceiptScanPageState extends ConsumerState<ReceiptScanPage> {
   }
 
   Future<void> _pickImage(ImageSource source) async {
-    final x = await ImagePicker().pickImage(source: source, maxWidth: 2400, imageQuality: 90);
+    final x = await ImagePicker().pickImage(source: source, maxWidth: 1600, imageQuality: 70);
     if (x != null) await _handle(File(x.path), isPdf: false);
   }
 

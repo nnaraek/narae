@@ -3,7 +3,8 @@
 import { adminClient, json, requireUser, userClient } from "../_shared/clients.ts";
 
 const ALLOWED = new Set(["image/jpeg", "image/png", "application/pdf"]);
-const MAX_BYTES = 10 * 1024 * 1024;
+const MAX_BYTES = 3 * 1024 * 1024; // app compresses to ~0.4 MB; PDFs are rarely larger
+const DAILY_LIMIT = 50; // abuse guard, not a product limit
 const EXT: Record<string, string> = {
   "image/jpeg": "jpg",
   "image/png": "png",
@@ -22,6 +23,11 @@ Deno.serve(async (req) => {
   const hash: string | null = typeof b.image_hash === "string" && /^[0-9a-f]{64}$/.test(b.image_hash)
     ? b.image_hash
     : null;
+
+  const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const { count } = await sb.from("receipts").select("id", { count: "exact", head: true })
+    .eq("user_id", user.id).gte("created_at", since);
+  if ((count ?? 0) >= DAILY_LIMIT) return json({ error: "daily_limit_reached" }, 429);
 
   // Insert through the caller's client: RLS enforces own user_id and household membership.
   const { data: receipt, error } = await sb
