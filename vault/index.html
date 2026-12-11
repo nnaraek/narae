@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>비밀번호 금고</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--line:#334155;--tx:#e2e8f0;--mut:#94a3b8;--ac:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.4 -apple-system,system-ui,"Apple SD Gothic Neo",sans-serif;padding-bottom:env(safe-area-inset-bottom)}
+header{position:sticky;top:0;background:var(--bg);padding:14px 16px;display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--line);z-index:5}
+header h1{font-size:18px;margin:0;flex:1}
+button,input,select{font:inherit;color:var(--tx)}
+button{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 13px;cursor:pointer}
+button.pri{background:var(--ac);color:#06202e;border-color:var(--ac);font-weight:600}
+button.sm{padding:6px 10px;font-size:14px}
+button.danger{color:var(--bad)}
+input,select{width:100%;background:#0b1220;border:1px solid var(--line);border-radius:10px;padding:11px 12px}
+label{display:block;font-size:13px;color:var(--mut);margin:12px 0 4px}
+main{padding:12px 16px 90px;max-width:560px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:10px}
+.row{display:flex;align-items:center;gap:8px}
+.grow{flex:1;min-width:0}
+.name{font-weight:600;font-size:17px}
+.sub{color:var(--mut);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pw{font-family:ui-monospace,Menlo,monospace;letter-spacing:1px;margin:8px 0;word-break:break-all}
+.badge{font-size:12px;padding:3px 8px;border-radius:99px;border:1px solid currentColor;white-space:nowrap}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.fab{position:fixed;right:18px;bottom:calc(18px + env(safe-area-inset-bottom));width:56px;height:56px;border-radius:50%;font-size:28px;padding:0}
+.modal{position:fixed;inset:0;background:rgba(2,6,23,.75);display:flex;align-items:flex-end;justify-content:center;z-index:20}
+.sheet{background:var(--bg);border:1px solid var(--line);border-radius:18px 18px 0 0;width:100%;max-width:560px;max-height:92vh;overflow:auto;padding:18px}
+.sheet h2{margin:0 0 4px;font-size:18px}
+.toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:#000;color:#fff;padding:10px 16px;border-radius:99px;font-size:14px;z-index:40;opacity:.95}
+.lock{max-width:380px;margin:12vh auto;padding:0 20px}
+.lock h1{font-size:24px}
+.hint{color:var(--mut);font-size:13px}
+.err{color:var(--bad);font-size:14px;min-height:20px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.empty{text-align:center;color:var(--mut);margin-top:60px}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+'use strict';
+/* ---------- 유틸 ---------- */
+const $app = document.getElementById('app');
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = u8 => btoa(String.fromCharCode(...u8));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const DAY = 864e5;
+const STORE = 'vault.v1';
+
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids.flat()) if (k != null && k !== false) el.append(k.nodeType ? k : document.createTextNode(k));
+  return el;
+}
+function toast(msg) {
+  const t = h('div', { class: 'toast' }, msg);
+  document.body.append(t); setTimeout(() => t.remove(), 2200);
+}
+
+/* ---------- 암호화 (AES-256-GCM, PBKDF2-SHA256) ---------- */
+const ITER = 600000;
+async function deriveKey(pw, salt, iter) {
+  const base = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, base,
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function seal(key, data) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(data)));
+  return { iv: b64(iv), ct: b64(new Uint8Array(ct)) };
+}
+async function unseal(key, blob) {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(blob.iv) }, key, unb64(blob.ct));
+  return JSON.parse(dec.decode(pt));
+}
+
+/* ---------- 상태 ---------- */
+let key = null, salt = null, iter = ITER;
+let vault = { items: [] };
+let query = '';
+const revealed = new Set();
+let idleTimer = null, clipTimer = null;
+
+async function persist() {
+  const blob = await seal(key, vault);
+  localStorage.setItem(STORE, JSON.stringify({ v: 1, salt: b64(salt), iter, ...blob }));
+}
+function lockNow() {
+  key = null; vault = { items: [] }; revealed.clear(); query = '';
+  document.querySelectorAll('.modal').forEach(m => m.remove());
+  renderLock();
+}
+function bumpIdle() {
+  clearTimeout(idleTimer);
+  if (key) idleTimer = setTimeout(lockNow, 2 * 60 * 1000);
+}
+['pointerdown', 'keydown', 'scroll'].forEach(e => addEventListener(e, bumpIdle, { passive: true }));
+document.addEventListener('visibilitychange', () => { if (document.hidden && key) lockNow(); });
+
+/* ---------- 클립보드 (30초 후 자동 삭제) ---------- */
+async function copy(text, label = '복사됨') {
+  try { await navigator.clipboard.writeText(text); }
+  catch { toast('복사 실패: 브라우저 권한을 확인하세요'); return false; }
+  toast(label + ' · 30초 후 클립보드 삭제');
+  clearTimeout(clipTimer);
+  clipTimer = setTimeout(() => navigator.clipboard.writeText(' ').catch(() => {}), 30000);
+  return true;
+}
+
+/* ---------- 비밀번호 생성 ---------- */
+function genPassword(len = 20) {
+  const sets = ['abcdefghijkmnopqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789', '!@#$%^&*-_=+?'];
+  const all = sets.join('');
+  const rnd = n => { const a = new Uint32Array(1); const lim = 2 ** 32 - (2 ** 32 % n); let x; do { crypto.getRandomValues(a); x = a[0]; } while (x >= lim); return x % n; };
+  const out = sets.map(s => s[rnd(s.length)]);
+  while (out.length < len) out.push(all[rnd(all.length)]);
+  for (let i = out.length - 1; i > 0; i--) { const j = rnd(i + 1); [out[i], out[j]] = [out[j], out[i]]; }
+  return out.join('');
+}
+
+/* ---------- 서비스 프리셋 (호주) ---------- */
+const PRESETS = [
+  ['Gmail / Google', 'myaccount.google.com/signinoptions/password'],
+  ['Apple ID', 'appleid.apple.com'],
+  ['Microsoft', 'account.live.com/password/change'],
+  ['myGov', 'my.gov.au'],
+  ['Commonwealth Bank', 'commbank.com.au'],
+  ['Westpac', 'westpac.com.au'],
+  ['ANZ', 'anz.com.au'],
+  ['NAB', 'nab.com.au'],
+  ['Telstra', 'telstra.com.au'],
+  ['Optus', 'optus.com.au'],
+  ['Woolworths', 'woolworths.com.au'],
+  ['Coles', 'coles.com.au'],
+  ['Medibank', 'medibank.com.au'],
+  ['Netflix', 'netflix.com'],
+  ['Amazon AU', 'amazon.com.au'],
+];
+function changeUrl(it) {
+  let u = (it.url || '').trim();
+  if (!u) return null;
+  if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+  try {
+    const x = new URL(u);
+    if (x.protocol !== 'https:') return null;
+    if (x.pathname === '/' && !x.search) x.pathname = '/.well-known/change-password';
+    return x.href;
+  } catch { return null; }
+}
+
+/* ---------- 변경일 표시 ---------- */
+function age(it) {
+  const d = Math.floor((Date.now() - it.changed) / DAY);
+  const cls = d < 90 ? 'ok' : d < 365 ? 'warn' : 'bad';
+  const txt = d === 0 ? '오늘 변경' : d < 60 ? `${d}일 전` : d < 730 ? `${Math.floor(d / 30)}개월 전` : `${Math.floor(d / 365)}년 전`;
+  return h('span', { class: 'badge ' + cls }, txt);
+}
+
+/* ---------- 화면: 잠금 ---------- */
+function renderLock() {
+  const exists = !!localStorage.getItem(STORE);
+  const pw = h('input', { type: 'password', autocomplete: exists ? 'current-password' : 'new-password', placeholder: '마스터 비밀번호' });
+  const pw2 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: '마스터 비밀번호 확인' });
+  const err = h('div', { class: 'err' });
+  const btn = h('button', { class: 'pri', style: 'width:100%;margin-top:14px' }, exists ? '잠금 해제' : '금고 만들기');
+  const go = async () => {
+    err.textContent = ''; btn.disabled = true; btn.textContent = '처리 중…';
+    try {
+      if (exists) {
+        const s = JSON.parse(localStorage.getItem(STORE));
+        const k = await deriveKey(pw.value, unb64(s.salt), s.iter);
+        try { vault = await unseal(k, s); } catch { throw new Error('마스터 비밀번호가 틀렸습니다'); }
+        key = k; salt = unb64(s.salt); iter = s.iter;
+      } else {
+        if (pw.value.length < 10) throw new Error('마스터 비밀번호는 10자 이상이어야 합니다');
+        if (pw.value !== pw2.value) throw new Error('비밀번호 확인이 일치하지 않습니다');
+        salt = crypto.getRandomValues(new Uint8Array(16)); iter = ITER;
+        key = await deriveKey(pw.value, salt, iter); vault = { items: [] };
+        await persist();
+      }
+      bumpIdle(); renderList();
+    } catch (e) { err.textContent = e.message; btn.disabled = false; btn.textContent = exists ? '잠금 해제' : '금고 만들기'; }
+  };
+  btn.onclick = go;
+  pw.addEventListener('keydown', e => { if (e.key === 'Enter') (exists ? go() : pw2.focus()); });
+  pw2.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+  $app.replaceChildren(h('div', { class: 'lock' },
+    h('h1', {}, '🔐 비밀번호 금고'),
+    h('p', { class: 'hint' }, exists ? '마스터 비밀번호를 입력하세요.' : '처음이시네요. 마스터 비밀번호를 정하세요. 잊어버리면 아무도 복구할 수 없습니다.'),
+    pw, exists ? null : h('div', { style: 'height:8px' }), exists ? null : pw2, err, btn,
+    h('p', { class: 'hint', style: 'margin-top:18px' }, '데이터는 이 기기에서 암호화되어 저장됩니다. 2분 동안 사용하지 않거나 앱을 벗어나면 자동으로 잠깁니다.')
+  ));
+  pw.focus();
+}
+
+/* ---------- 화면: 목록 ---------- */
+function renderList() {
+  const items = vault.items
+    .filter(i => (i.name + ' ' + (i.user || '')).toLowerCase().includes(query.toLowerCase()))
+    .sort((a, b) => a.changed - b.changed); // 오래된 것부터
+  const search = h('input', { type: 'search', placeholder: '검색', value: query, style: 'margin-bottom:12px', onkeyup: e => { query = e.target.value; renderListBody(); } });
+  const body = h('div', { id: 'listbody' });
+  $app.replaceChildren(
+    h('header', {}, h('h1', {}, '🔐 비밀번호 금고'),
+      h('button', { class: 'sm', onclick: renderSettings }, '설정'),
+      h('button', { class: 'sm', onclick: lockNow }, '잠금')),
+    h('main', {}, vault.items.length > 3 ? search : null, body),
+    h('button', { class: 'pri fab', onclick: () => editItem(), 'aria-label': '추가' }, '+')
+  );
+  renderListBody();
+}
+function renderListBody() {
+  const body = document.getElementById('listbody'); if (!body) return;
+  const items = vault.items
+    .filter(i => (i.name + ' ' + (i.user || '')).toLowerCase().includes(query.toLowerCase()))
+    .sort((a, b) => a.changed - b.changed);
+  if (!items.length) {
+    body.replaceChildren(h('div', { class: 'empty' }, vault.items.length ? '검색 결과가 없습니다' : '오른쪽 아래 + 버튼으로 서비스를 추가하세요.'));
+    return;
+  }
+  body.replaceChildren(...items.map(card));
+}
+function card(it) {
+  const shown = revealed.has(it.id);
+  const url = changeUrl(it);
+  return h('div', { class: 'card' },
+    h('div', { class: 'row' },
+      h('div', { class: 'grow' }, h('div', { class: 'name' }, it.name), h('div', { class: 'sub' }, it.user || '')),
+      age(it)),
+    h('div', { class: 'pw' }, shown ? it.password : '•'.repeat(Math.min(it.password.length, 16))),
+    it.pending ? h('div', { class: 'hint warn', style: 'margin-bottom:6px' }, '⏳ 변경 진행 중 (새 비밀번호가 임시 저장됨)') : null,
+    h('div', { class: 'acts' },
+      h('button', { class: 'pri sm', onclick: () => copy(it.password, '비밀번호 복사됨') }, '복사'),
+      h('button', { class: 'sm', onclick: () => { shown ? revealed.delete(it.id) : revealed.add(it.id); renderListBody(); } }, shown ? '숨기기' : '보기'),
+      it.user ? h('button', { class: 'sm', onclick: () => copy(it.user, '아이디 복사됨') }, '아이디') : null,
+      h('button', { class: 'sm', onclick: () => startChange(it) }, '비밀번호 변경'),
+      h('button', { class: 'sm', onclick: () => editItem(it) }, '편집'))
+  );
+}
+
+/* ---------- 비밀번호 변경 흐름 ---------- */
+async function startChange(it) {
+  if (!it.pending) { it.pending = genPassword(); await persist(); }
+  await copy(it.pending, '새 비밀번호 복사됨');
+  const url = changeUrl(it);
+  if (url) window.open(url, '_blank', 'noopener,noreferrer');
+  renderListBody();
+  const m = h('div', { class: 'modal' }, h('div', { class: 'sheet' },
+    h('h2', {}, it.name + ' 비밀번호 변경'),
+    h('p', { class: 'hint' }, url ? '열린 페이지에서 새 비밀번호를 붙여넣어 변경하세요. 변경이 끝나면 아래 버튼을 누르세요.' : '이 서비스의 변경 페이지 주소가 없습니다. 직접 사이트에서 변경한 뒤 아래 버튼을 누르세요. (편집에서 주소를 넣을 수 있습니다)'),
+    h('div', { class: 'card pw' }, it.pending),
+    h('div', { class: 'acts' },
+      h('button', { class: 'sm', onclick: () => copy(it.pending, '새 비밀번호 복사됨') }, '다시 복사'),
+      url ? h('button', { class: 'sm', onclick: () => window.open(url, '_blank', 'noopener,noreferrer') }, '변경 페이지 다시 열기') : null,
+      h('button', { class: 'sm', onclick: async () => { it.pending = genPassword(); await persist(); m.remove(); startChange(it); } }, '다시 생성')),
+    h('div', { class: 'acts', style: 'margin-top:16px' },
+      h('button', { class: 'pri', onclick: async () => {
+        it.prev = { password: it.password, at: it.changed };
+        it.password = it.pending; delete it.pending; it.changed = Date.now();
+        await persist(); m.remove(); renderListBody(); toast('변경 완료로 저장했습니다');
+      } }, '사이트에서 변경 완료'),
+      h('button', { onclick: () => m.remove() }, '나중에 (임시 저장 유지)'),
+      h('button', { class: 'danger', onclick: async () => { delete it.pending; await persist(); m.remove(); renderListBody(); } }, '취소'))
+  ));
+  document.body.append(m);
+}
+
+/* ---------- 추가 / 편집 ---------- */
+function editItem(it) {
+  const isNew = !it;
+  const d = it ? { ...it } : { id: crypto.randomUUID(), name: '', user: '', url: '', password: '', changed: Date.now() };
+  const name = h('input', { value: d.name, placeholder: '서비스 이름', autocomplete: 'off' });
+  const user = h('input', { value: d.user, placeholder: '이메일 / 아이디', autocomplete: 'off', autocapitalize: 'off' });
+  const url = h('input', { value: d.url, placeholder: 'commbank.com.au 또는 변경 페이지 주소', autocomplete: 'off', autocapitalize: 'off' });
+  const pw = h('input', { value: d.password, type: 'text', placeholder: '비밀번호', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+  const err = h('div', { class: 'err' });
+  const chips = h('div', { class: 'chips' }, ...PRESETS.map(([n, u]) =>
+    h('button', { class: 'sm', onclick: () => { name.value = n; url.value = u; } }, n)));
+  const m = h('div', { class: 'modal' }, h('div', { class: 'sheet' },
+    h('h2', {}, isNew ? '서비스 추가' : '편집'),
+    isNew ? chips : null,
+    h('label', {}, '서비스'), name, h('label', {}, '아이디'), user, h('label', {}, '변경 페이지 주소 (도메인만 써도 됨)'), url,
+    h('label', {}, '비밀번호'), pw,
+    h('div', { class: 'acts' }, h('button', { class: 'sm', onclick: () => { pw.value = genPassword(); } }, '자동 생성')),
+    isNew ? null : h('label', {}, '마지막 변경일'),
+    isNew ? null : h('input', { type: 'date', value: new Date(d.changed).toISOString().slice(0, 10), id: 'chg' }),
+    err,
+    h('div', { class: 'acts', style: 'margin-top:12px' },
+      h('button', { class: 'pri', onclick: async () => {
+        if (!name.value.trim() || !pw.value) { err.textContent = '서비스 이름과 비밀번호는 필수입니다'; return; }
+        d.name = name.value.trim(); d.user = user.value.trim(); d.url = url.value.trim(); d.password = pw.value;
+        const c = document.getElementById('chg'); if (c && c.value) d.changed = new Date(c.value + 'T12:00:00').getTime();
+        if (isNew) vault.items.push(d); else Object.assign(it, d);
+        await persist(); m.remove(); renderListBody();
+      } }, '저장'),
+      h('button', { onclick: () => m.remove() }, '닫기'),
+      isNew ? null : h('button', { class: 'danger', onclick: async () => {
+        if (!confirm(it.name + ' 항목을 삭제할까요?')) return;
+        vault.items = vault.items.filter(x => x.id !== it.id); await persist(); m.remove(); renderListBody();
+      } }, '삭제'))
+  ));
+  document.body.append(m); name.focus();
+}
+
+/* ---------- 설정: 백업 / 복원 (기기 변경용) ---------- */
+function renderSettings() {
+  const file = h('input', { type: 'file', accept: '.json,application/json', style: 'display:none' });
+  file.addEventListener('change', async () => {
+    const f = file.files[0]; if (!f) return;
+    try {
+      const s = JSON.parse(await f.text());
+      const mp = prompt('이 백업 파일의 마스터 비밀번호를 입력하세요');
+      if (!mp) return;
+      const k = await deriveKey(mp, unb64(s.salt), s.iter);
+      const v = await unseal(k, s);
+      if (!confirm(`백업에 ${v.items.length}개 항목이 있습니다. 현재 금고를 이 백업으로 교체할까요?`)) return;
+      localStorage.setItem(STORE, JSON.stringify(s));
+      key = k; salt = unb64(s.salt); iter = s.iter; vault = v; renderList(); toast('복원 완료');
+    } catch { toast('복원 실패: 파일 또는 비밀번호를 확인하세요'); }
+  });
+  const m = h('div', { class: 'modal' }, h('div', { class: 'sheet' },
+    h('h2', {}, '설정'),
+    h('p', { class: 'hint' }, '폰을 바꿀 때: 여기서 암호화된 백업 파일을 저장해 새 폰에서 복원하세요. 파일은 마스터 비밀번호 없이는 열 수 없습니다. (클라우드 자동 동기화는 다음 단계)'),
+    h('div', { class: 'acts' },
+      h('button', { class: 'pri', onclick: () => {
+        const blob = new Blob([localStorage.getItem(STORE)], { type: 'application/json' });
+        const a = h('a', { href: URL.createObjectURL(blob), download: `vault-backup-${new Date().toISOString().slice(0, 10)}.json` });
+        document.body.append(a); a.click(); a.remove(); toast('백업 파일 저장됨');
+      } }, '암호화 백업 내보내기'),
+      h('button', { onclick: () => file.click() }, '백업에서 복원'),
+      file),
+    h('div', { class: 'acts', style: 'margin-top:16px' }, h('button', { onclick: () => m.remove() }, '닫기'))
+  ));
+  document.body.append(m);
+}
+
+if (!window.isSecureContext || !crypto.subtle) {
+  $app.replaceChildren(h('div', { class: 'lock' }, h('h1', {}, '보안 연결 필요'), h('p', { class: 'hint' }, 'HTTPS 주소로 열어야 암호화 기능을 쓸 수 있습니다.')));
+} else renderLock();
+</script>
+</body>
+</html>
