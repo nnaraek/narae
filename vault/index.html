@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f172a">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src https://*.supabase.co; base-uri 'none'; form-action 'none'">
 <title>비밀번호 금고</title>
 <style>
 :root{--bg:#0f172a;--card:#1e293b;--line:#334155;--tx:#e2e8f0;--mut:#94a3b8;--ac:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444}
@@ -72,11 +72,14 @@ function toast(msg) {
 
 /* ---------- 암호화 (AES-256-GCM, PBKDF2-SHA256) ---------- */
 const ITER = 600000;
-async function deriveKey(pw, salt, iter) {
-  const base = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, base,
-    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+async function pbkdf2Bits(pw, salt, iter, bits = 256) {
+  const base = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, base, bits));
 }
+const aesKey = raw => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function deriveKey(pw, salt, iter) { return aesKey(await pbkdf2Bits(pw, salt, iter)); }
+const rand = n => crypto.getRandomValues(new Uint8Array(n));
+const hex = u => [...u].map(x => x.toString(16).padStart(2, '0')).join('');
 async function seal(key, data) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(data)));
@@ -94,10 +97,161 @@ let query = '';
 const revealed = new Set();
 let idleTimer = null, clipTimer = null;
 
-async function persist() {
+const BIO = 'vault.bio';
+// 서버 설정(공개해도 되는 값): 비어 있으면 동기화 기능이 꺼집니다.
+const SYNC = { url: '', key: '' };
+
+async function saveLocal() {
   const blob = await seal(key, vault);
   localStorage.setItem(STORE, JSON.stringify({ v: 1, salt: b64(salt), iter, ...blob }));
 }
+async function persist() { await saveLocal(); syncSoon(); }
+
+/* ---------- 병합 (항목별 최신 수정본 우선, 삭제는 묘비로 기록) ---------- */
+const stamp = it => it.updated || it.changed || 0;
+function mergeVaults(a, b) {
+  const del = { ...(a.deleted || {}) };
+  for (const [id, t] of Object.entries(b.deleted || {})) del[id] = Math.max(del[id] || 0, t);
+  const best = new Map();
+  for (const it of [...a.items, ...b.items]) {
+    const cur = best.get(it.id);
+    if (!cur || stamp(it) > stamp(cur)) best.set(it.id, it);
+  }
+  const items = [...best.values()].filter(it => !(del[it.id] >= stamp(it)));
+  return { ...a, items, deleted: del };
+}
+
+/* ---------- 동기화 (서버에는 암호문만 저장) ---------- */
+async function rpc(fn, args) {
+  if (!SYNC.url) throw new Error('서버 설정이 아직 없습니다');
+  const headers = { 'Content-Type': 'application/json', apikey: SYNC.key };
+  if (SYNC.key.startsWith('eyJ')) headers.Authorization = 'Bearer ' + SYNC.key;
+  const r = await fetch(`${SYNC.url}/rest/v1/rpc/${fn}`, { method: 'POST', headers, body: JSON.stringify(args), cache: 'no-store' });
+  if (r.status === 403 || r.status === 401) throw new Error('인증 실패: 동기화 이름 또는 마스터 비밀번호가 다릅니다');
+  if (!r.ok) throw new Error('서버 오류 (' + r.status + ')');
+  return r.json();
+}
+// 마스터 비밀번호 + 동기화 이름에서 서버용 id/토큰을 만든다 (금고 암호화 키와는 별개 값)
+async function syncCreds(name, pw) {
+  const bits = await pbkdf2Bits(pw, enc.encode('vault-sync-v1:' + name.trim().toLowerCase()), ITER, 384);
+  return { id: hex(bits.slice(0, 16)), token: hex(bits.slice(16)), name: name.trim().toLowerCase() };
+}
+const syncState = { busy: false, again: false, last: 0, err: '' };
+let syncT = null;
+function syncSoon() { if (!vault.sync || !SYNC.url) return; clearTimeout(syncT); syncT = setTimeout(syncNow, 1500); }
+function paintSync() {
+  const el = document.getElementById('syncst'); if (!el) return;
+  if (!vault.sync) { el.style.display = 'none'; return; }
+  el.style.display = '';
+  el.textContent = syncState.busy ? '☁ …' : syncState.err ? '⚠ 동기화' : '☁ ✓';
+  el.title = syncState.err || (syncState.last ? '동기화됨 ' + new Date(syncState.last).toLocaleTimeString() : '');
+}
+async function syncNow() {
+  if (!key || !vault.sync || !SYNC.url) return;
+  if (syncState.busy) { syncState.again = true; return; }
+  syncState.busy = true; syncState.err = ''; paintSync();
+  try {
+    for (let n = 0; ; n++) {
+      const { id, token } = vault.sync;
+      const r = await rpc('vault_get', { p_id: id, p_token: token });
+      let ver = 0;
+      if (r.exists) {
+        if (r.salt !== b64(salt)) throw new Error('서버 금고가 다른 비밀번호로 만들어졌습니다. 동기화를 껐다가 다시 켜세요');
+        let remote; try { remote = await unseal(key, r); } catch { throw new Error('서버 금고를 열 수 없습니다'); }
+        vault = mergeVaults(vault, remote); ver = r.version;
+        await saveLocal();
+      }
+      const p = { salt: b64(salt), iter, ...(await seal(key, vault)) };
+      const w = await rpc('vault_put', { p_id: id, p_token: token, p_salt: p.salt, p_iter: p.iter, p_iv: p.iv, p_ct: p.ct, p_expected: ver });
+      if (w.ok) { syncState.last = Date.now(); break; }
+      if (n >= 3) throw new Error('충돌이 계속됩니다. 잠시 후 다시 시도하세요');
+    }
+    if (document.getElementById('listbody')) renderListBody();
+  } catch (e) {
+    syncState.err = e.message === 'Failed to fetch' ? '오프라인 (나중에 다시 동기화됩니다)' : e.message;
+  } finally {
+    syncState.busy = false; paintSync();
+    if (syncState.again) { syncState.again = false; syncNow(); }
+  }
+}
+async function enableSync(name, pw) {
+  if (!SYNC.url) throw new Error('서버 설정이 아직 없습니다');
+  if (!name.trim()) throw new Error('동기화 이름을 입력하세요');
+  const stored = JSON.parse(localStorage.getItem(STORE));
+  try { await unseal(await deriveKey(pw, unb64(stored.salt), stored.iter), stored); } catch { throw new Error('마스터 비밀번호가 틀렸습니다'); }
+  const creds = await syncCreds(name, pw);
+  const r = await rpc('vault_get', { p_id: creds.id, p_token: creds.token });
+  if (r.exists) { // 이미 다른 기기에서 올린 금고가 있으면 합치고, 그 금고의 키를 따른다
+    const k2 = await deriveKey(pw, unb64(r.salt), r.iter);
+    let remote; try { remote = await unseal(k2, r); } catch { throw new Error('서버 금고를 열 수 없습니다 (마스터 비밀번호 확인)'); }
+    vault = mergeVaults(vault, remote);
+    key = k2; salt = unb64(r.salt); iter = r.iter;
+    localStorage.removeItem(BIO);
+  }
+  vault.sync = creds;
+  await saveLocal();
+  await syncNow();
+  if (syncState.err) throw new Error(syncState.err);
+}
+async function importFromServer(name, pw) {
+  const creds = await syncCreds(name, pw);
+  const r = await rpc('vault_get', { p_id: creds.id, p_token: creds.token });
+  if (!r.exists) throw new Error('서버에서 금고를 찾지 못했습니다. 이름과 마스터 비밀번호를 확인하세요');
+  const k = await deriveKey(pw, unb64(r.salt), r.iter);
+  let v; try { v = await unseal(k, r); } catch { throw new Error('금고를 열 수 없습니다 (마스터 비밀번호 확인)'); }
+  key = k; salt = unb64(r.salt); iter = r.iter; vault = v; vault.sync = creds;
+  localStorage.removeItem(BIO);
+  await saveLocal();
+}
+async function restoreFromText(text, pw) {
+  const s = JSON.parse(text);
+  const k = await deriveKey(pw, unb64(s.salt), s.iter);
+  const v = await unseal(k, s);
+  localStorage.setItem(STORE, text); localStorage.removeItem(BIO);
+  key = k; salt = unb64(s.salt); iter = s.iter; vault = v;
+}
+
+/* ---------- 생체인증 (WebAuthn PRF: 지문/Face ID가 만드는 비밀값으로 금고 키를 감싼다) ---------- */
+const bioSalt = enc.encode('vault-bio-prf-v1');
+async function bioSupported() {
+  try { return !!(window.PublicKeyCredential && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); }
+  catch { return false; }
+}
+async function prfKey(credId) {
+  const a = await navigator.credentials.get({ publicKey: {
+    challenge: rand(32), rpId: location.hostname, userVerification: 'required', timeout: 60000,
+    allowCredentials: [{ type: 'public-key', id: credId }],
+    extensions: { prf: { eval: { first: bioSalt } } } } });
+  const out = a.getClientExtensionResults().prf?.results?.first;
+  if (!out) throw new Error('이 기기/브라우저는 생체인증 잠금 해제를 지원하지 않습니다');
+  return aesKey(new Uint8Array(out).slice(0, 32));
+}
+async function enrollBio(pw) {
+  const s = JSON.parse(localStorage.getItem(STORE));
+  const raw = await pbkdf2Bits(pw, unb64(s.salt), s.iter);
+  try { await unseal(await aesKey(raw), s); } catch { throw new Error('마스터 비밀번호가 틀렸습니다'); }
+  const cred = await navigator.credentials.create({ publicKey: {
+    rp: { name: '비밀번호 금고', id: location.hostname },
+    user: { id: rand(16), name: 'vault', displayName: '금고' },
+    challenge: rand(32), timeout: 60000,
+    pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+    authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'preferred' },
+    extensions: { prf: {} } } });
+  const credId = new Uint8Array(cred.rawId);
+  const wk = await prfKey(credId);
+  const iv = rand(12);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, wk, raw));
+  localStorage.setItem(BIO, JSON.stringify({ cred: b64(credId), iv: b64(iv), ct: b64(ct), salt: s.salt }));
+}
+async function bioUnlock() {
+  const b = JSON.parse(localStorage.getItem(BIO)), s = JSON.parse(localStorage.getItem(STORE));
+  if (b.salt !== s.salt) { localStorage.removeItem(BIO); throw new Error('금고가 바뀌어 생체인증을 다시 설정해야 합니다'); }
+  const wk = await prfKey(unb64(b.cred));
+  const raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(b.iv) }, wk, unb64(b.ct)));
+  const k = await aesKey(raw);
+  vault = await unseal(k, s); key = k; salt = unb64(s.salt); iter = s.iter;
+}
+function afterUnlock() { bumpIdle(); renderList(); syncNow(); }
 function lockNow() {
   key = null; vault = { items: [] }; revealed.clear(); query = '';
   document.querySelectorAll('.modal').forEach(m => m.remove());
@@ -172,10 +326,12 @@ function age(it) {
 /* ---------- 화면: 잠금 ---------- */
 function renderLock() {
   const exists = !!localStorage.getItem(STORE);
+  const hasBio = exists && !!localStorage.getItem(BIO);
   const pw = h('input', { type: 'password', autocomplete: exists ? 'current-password' : 'new-password', placeholder: '마스터 비밀번호' });
   const pw2 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: '마스터 비밀번호 확인' });
   const err = h('div', { class: 'err' });
-  const btn = h('button', { class: 'pri', style: 'width:100%;margin-top:14px' }, exists ? '잠금 해제' : '금고 만들기');
+  const label = exists ? '잠금 해제' : '금고 만들기';
+  const btn = h('button', { class: hasBio ? '' : 'pri', style: 'width:100%;margin-top:14px' }, label);
   const go = async () => {
     err.textContent = ''; btn.disabled = true; btn.textContent = '처리 중…';
     try {
@@ -187,40 +343,73 @@ function renderLock() {
       } else {
         if (pw.value.length < 10) throw new Error('마스터 비밀번호는 10자 이상이어야 합니다');
         if (pw.value !== pw2.value) throw new Error('비밀번호 확인이 일치하지 않습니다');
-        salt = crypto.getRandomValues(new Uint8Array(16)); iter = ITER;
+        salt = rand(16); iter = ITER;
         key = await deriveKey(pw.value, salt, iter); vault = { items: [] };
-        await persist();
+        await saveLocal();
       }
-      bumpIdle(); renderList();
-    } catch (e) { err.textContent = e.message; btn.disabled = false; btn.textContent = exists ? '잠금 해제' : '금고 만들기'; }
+      afterUnlock();
+    } catch (e) { err.textContent = e.message; btn.disabled = false; btn.textContent = label; }
   };
   btn.onclick = go;
   pw.addEventListener('keydown', e => { if (e.key === 'Enter') (exists ? go() : pw2.focus()); });
   pw2.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+  const bioBtn = hasBio ? h('button', { class: 'pri', style: 'width:100%;margin-top:6px', onclick: async () => {
+    err.textContent = '';
+    try { await bioUnlock(); afterUnlock(); }
+    catch (e) { err.textContent = e.name === 'NotAllowedError' ? '인증이 취소되었습니다' : e.message; }
+  } }, '🔓 지문 / Face ID로 열기') : null;
   $app.replaceChildren(h('div', { class: 'lock' },
     h('h1', {}, '🔐 비밀번호 금고'),
-    h('p', { class: 'hint' }, exists ? '마스터 비밀번호를 입력하세요.' : '처음이시네요. 마스터 비밀번호를 정하세요. 잊어버리면 아무도 복구할 수 없습니다.'),
+    h('p', { class: 'hint' }, exists ? (hasBio ? '지문/Face ID 또는 마스터 비밀번호로 여세요.' : '마스터 비밀번호를 입력하세요.') : '처음이시네요. 마스터 비밀번호를 정하세요. 잊어버리면 아무도 복구할 수 없습니다.'),
+    bioBtn, h('div', { style: 'height:10px' }),
     pw, exists ? null : h('div', { style: 'height:8px' }), exists ? null : pw2, err, btn,
+    exists ? null : h('button', { class: 'sm', style: 'width:100%;margin-top:18px', onclick: renderImport }, '이미 쓰던 금고가 있어요 (불러오기)'),
     h('p', { class: 'hint', style: 'margin-top:18px' }, '데이터는 이 기기에서 암호화되어 저장됩니다. 2분 동안 사용하지 않거나 앱을 벗어나면 자동으로 잠깁니다.')
   ));
-  pw.focus();
+  if (!hasBio) pw.focus();
+}
+
+function renderImport() {
+  const name = h('input', { placeholder: '동기화 이름 (예: 이메일)', autocapitalize: 'off', autocomplete: 'off' });
+  const pw = h('input', { type: 'password', placeholder: '마스터 비밀번호' });
+  const err = h('div', { class: 'err' });
+  const syncBtn = h('button', { class: 'pri', style: 'width:100%;margin-top:12px' }, '서버에서 불러오기');
+  syncBtn.onclick = async () => {
+    err.textContent = ''; syncBtn.disabled = true; syncBtn.textContent = '불러오는 중…';
+    try { await importFromServer(name.value, pw.value); afterUnlock(); }
+    catch (e) { err.textContent = e.message === 'Failed to fetch' ? '네트워크에 연결되어 있지 않습니다' : e.message; syncBtn.disabled = false; syncBtn.textContent = '서버에서 불러오기'; }
+  };
+  const fpw = h('input', { type: 'password', placeholder: '백업 파일의 마스터 비밀번호' });
+  const file = h('input', { type: 'file', accept: '.json,application/json', style: 'display:none' });
+  file.addEventListener('change', async () => {
+    const f = file.files[0]; if (!f) return;
+    err.textContent = '';
+    try { await restoreFromText(await f.text(), fpw.value); afterUnlock(); }
+    catch { err.textContent = '복원 실패: 파일 또는 비밀번호를 확인하세요'; }
+  });
+  $app.replaceChildren(h('div', { class: 'lock' },
+    h('h1', {}, '금고 불러오기'),
+    SYNC.url ? h('div', {}, h('p', { class: 'hint' }, '다른 폰에서 동기화를 켜 두었다면 같은 이름과 마스터 비밀번호로 불러올 수 있습니다.'), name, h('div', { style: 'height:8px' }), pw, syncBtn) : null,
+    h('p', { class: 'hint', style: 'margin-top:24px' }, '또는 암호화 백업 파일로 복원'),
+    fpw, h('button', { style: 'width:100%;margin-top:8px', onclick: () => file.click() }, '백업 파일 선택'), file,
+    err,
+    h('button', { class: 'sm', style: 'width:100%;margin-top:18px', onclick: renderLock }, '← 뒤로')
+  ));
 }
 
 /* ---------- 화면: 목록 ---------- */
 function renderList() {
-  const items = vault.items
-    .filter(i => (i.name + ' ' + (i.user || '')).toLowerCase().includes(query.toLowerCase()))
-    .sort((a, b) => a.changed - b.changed); // 오래된 것부터
   const search = h('input', { type: 'search', placeholder: '검색', value: query, style: 'margin-bottom:12px', onkeyup: e => { query = e.target.value; renderListBody(); } });
   const body = h('div', { id: 'listbody' });
   $app.replaceChildren(
     h('header', {}, h('h1', {}, '🔐 비밀번호 금고'),
+      h('button', { class: 'sm', id: 'syncst', onclick: syncNow, style: 'display:none' }),
       h('button', { class: 'sm', onclick: renderSettings }, '설정'),
       h('button', { class: 'sm', onclick: lockNow }, '잠금')),
     h('main', {}, vault.items.length > 3 ? search : null, body),
     h('button', { class: 'pri fab', onclick: () => editItem(), 'aria-label': '추가' }, '+')
   );
-  renderListBody();
+  renderListBody(); paintSync();
 }
 function renderListBody() {
   const body = document.getElementById('listbody'); if (!body) return;
@@ -253,7 +442,7 @@ function card(it) {
 
 /* ---------- 비밀번호 변경 흐름 ---------- */
 async function startChange(it) {
-  if (!it.pending) { it.pending = genPassword(); await persist(); }
+  if (!it.pending) { it.pending = genPassword(); it.updated = Date.now(); await persist(); }
   await copy(it.pending, '새 비밀번호 복사됨');
   const url = changeUrl(it);
   if (url) window.open(url, '_blank', 'noopener,noreferrer');
@@ -265,15 +454,15 @@ async function startChange(it) {
     h('div', { class: 'acts' },
       h('button', { class: 'sm', onclick: () => copy(it.pending, '새 비밀번호 복사됨') }, '다시 복사'),
       url ? h('button', { class: 'sm', onclick: () => window.open(url, '_blank', 'noopener,noreferrer') }, '변경 페이지 다시 열기') : null,
-      h('button', { class: 'sm', onclick: async () => { it.pending = genPassword(); await persist(); m.remove(); startChange(it); } }, '다시 생성')),
+      h('button', { class: 'sm', onclick: async () => { it.pending = genPassword(); it.updated = Date.now(); await persist(); m.remove(); startChange(it); } }, '다시 생성')),
     h('div', { class: 'acts', style: 'margin-top:16px' },
       h('button', { class: 'pri', onclick: async () => {
         it.prev = { password: it.password, at: it.changed };
-        it.password = it.pending; delete it.pending; it.changed = Date.now();
+        it.password = it.pending; delete it.pending; it.changed = it.updated = Date.now();
         await persist(); m.remove(); renderListBody(); toast('변경 완료로 저장했습니다');
       } }, '사이트에서 변경 완료'),
       h('button', { onclick: () => m.remove() }, '나중에 (임시 저장 유지)'),
-      h('button', { class: 'danger', onclick: async () => { delete it.pending; await persist(); m.remove(); renderListBody(); } }, '취소'))
+      h('button', { class: 'danger', onclick: async () => { delete it.pending; it.updated = Date.now(); await persist(); m.remove(); renderListBody(); } }, '취소'))
   ));
   document.body.append(m);
 }
@@ -303,47 +492,89 @@ function editItem(it) {
         if (!name.value.trim() || !pw.value) { err.textContent = '서비스 이름과 비밀번호는 필수입니다'; return; }
         d.name = name.value.trim(); d.user = user.value.trim(); d.url = url.value.trim(); d.password = pw.value;
         const c = document.getElementById('chg'); if (c && c.value) d.changed = new Date(c.value + 'T12:00:00').getTime();
+        d.updated = Date.now();
         if (isNew) vault.items.push(d); else Object.assign(it, d);
         await persist(); m.remove(); renderListBody();
       } }, '저장'),
       h('button', { onclick: () => m.remove() }, '닫기'),
       isNew ? null : h('button', { class: 'danger', onclick: async () => {
         if (!confirm(it.name + ' 항목을 삭제할까요?')) return;
-        vault.items = vault.items.filter(x => x.id !== it.id); await persist(); m.remove(); renderListBody();
+        vault.items = vault.items.filter(x => x.id !== it.id); vault.deleted = { ...(vault.deleted || {}), [it.id]: Date.now() }; await persist(); m.remove(); renderListBody();
       } }, '삭제'))
   ));
   document.body.append(m); name.focus();
 }
 
-/* ---------- 설정: 백업 / 복원 (기기 변경용) ---------- */
-function renderSettings() {
+/* ---------- 설정 ---------- */
+async function renderSettings() {
+  const bioOk = await bioSupported();
+  const bioOn = !!localStorage.getItem(BIO);
+  const reopen = () => { m.remove(); renderSettings(); };
+  const fail = (box, e) => { box.textContent = e.name === 'NotAllowedError' ? '인증이 취소되었습니다' : (e.message === 'Failed to fetch' ? '네트워크에 연결되어 있지 않습니다' : e.message); };
+
+  // 생체인증
+  const bErr = h('div', { class: 'err' });
+  const bPw = h('input', { type: 'password', placeholder: '마스터 비밀번호 확인' });
+  const bioSec = h('div', {}, h('h2', {}, '지문 / Face ID'),
+    !bioOk ? h('p', { class: 'hint' }, '이 기기 또는 브라우저에서는 사용할 수 없습니다. (HTTPS 주소의 최신 Safari/Chrome 필요)') :
+    bioOn ? h('div', {}, h('p', { class: 'hint ok' }, '✓ 켜져 있습니다. 잠금 화면에서 지문/Face ID로 열 수 있습니다.'),
+      h('button', { class: 'sm danger', onclick: () => { localStorage.removeItem(BIO); reopen(); } }, '끄기')) :
+    h('div', {}, h('p', { class: 'hint' }, '켜면 마스터 비밀번호 대신 지문/Face ID로 금고를 열 수 있습니다.'), bPw,
+      h('button', { class: 'pri sm', style: 'margin-top:8px', onclick: async () => {
+        bErr.textContent = '';
+        try { await enrollBio(bPw.value); toast('생체인증을 켰습니다'); reopen(); } catch (e) { fail(bErr, e); }
+      } }, '켜기'), bErr));
+
+  // 동기화
+  const sErr = h('div', { class: 'err' });
+  const sName = h('input', { placeholder: '동기화 이름 (예: 이메일)', autocapitalize: 'off', autocomplete: 'off' });
+  const sPw = h('input', { type: 'password', placeholder: '마스터 비밀번호 확인' });
+  let syncSec;
+  if (!SYNC.url) syncSec = h('div', {}, h('h2', {}, '기기 간 동기화'), h('p', { class: 'hint' }, '서버 설정이 아직 없어서 사용할 수 없습니다.'));
+  else if (vault.sync) syncSec = h('div', {}, h('h2', {}, '기기 간 동기화'),
+    h('p', { class: 'hint ok' }, '✓ 켜져 있습니다 · 이름: ' + vault.sync.name),
+    h('p', { class: 'hint' }, syncState.err ? '⚠ ' + syncState.err : syncState.last ? '마지막 동기화 ' + new Date(syncState.last).toLocaleTimeString() : ''),
+    h('div', { class: 'acts' },
+      h('button', { class: 'sm', onclick: async () => { await syncNow(); reopen(); } }, '지금 동기화'),
+      h('button', { class: 'sm danger', onclick: async () => {
+        const del = confirm('서버에 저장된 금고 데이터도 삭제할까요?\n(확인: 서버 데이터 삭제 후 끄기 / 취소: 이 기기에서만 끄기)');
+        try { if (del) await rpc('vault_delete', { p_id: vault.sync.id, p_token: vault.sync.token }); } catch (e) { toast('서버 삭제 실패: ' + e.message); return; }
+        delete vault.sync; await saveLocal(); reopen();
+      } }, '끄기')));
+  else syncSec = h('div', {}, h('h2', {}, '기기 간 동기화'),
+    h('p', { class: 'hint' }, '암호화된 금고만 서버에 올라갑니다. 새 폰에서는 같은 이름과 마스터 비밀번호로 불러옵니다.'), sName, h('div', { style: 'height:8px' }), sPw,
+    h('button', { class: 'pri sm', style: 'margin-top:8px', onclick: async (ev) => {
+      sErr.textContent = ''; ev.target.disabled = true;
+      try { await enableSync(sName.value, sPw.value); toast('동기화를 켰습니다'); reopen(); } catch (e) { fail(sErr, e); ev.target.disabled = false; }
+    } }, '켜기'), sErr);
+
+  // 백업
   const file = h('input', { type: 'file', accept: '.json,application/json', style: 'display:none' });
   file.addEventListener('change', async () => {
     const f = file.files[0]; if (!f) return;
     try {
-      const s = JSON.parse(await f.text());
-      const mp = prompt('이 백업 파일의 마스터 비밀번호를 입력하세요');
-      if (!mp) return;
-      const k = await deriveKey(mp, unb64(s.salt), s.iter);
-      const v = await unseal(k, s);
+      const text = await f.text();
+      const mp = prompt('이 백업 파일의 마스터 비밀번호를 입력하세요'); if (!mp) return;
+      const s = JSON.parse(text);
+      const v = await unseal(await deriveKey(mp, unb64(s.salt), s.iter), s);
       if (!confirm(`백업에 ${v.items.length}개 항목이 있습니다. 현재 금고를 이 백업으로 교체할까요?`)) return;
-      localStorage.setItem(STORE, JSON.stringify(s));
-      key = k; salt = unb64(s.salt); iter = s.iter; vault = v; renderList(); toast('복원 완료');
+      await restoreFromText(text, mp); m.remove(); renderList(); toast('복원 완료');
     } catch { toast('복원 실패: 파일 또는 비밀번호를 확인하세요'); }
   });
-  const m = h('div', { class: 'modal' }, h('div', { class: 'sheet' },
-    h('h2', {}, '설정'),
-    h('p', { class: 'hint' }, '폰을 바꿀 때: 여기서 암호화된 백업 파일을 저장해 새 폰에서 복원하세요. 파일은 마스터 비밀번호 없이는 열 수 없습니다. (클라우드 자동 동기화는 다음 단계)'),
+  const bak = h('div', {}, h('h2', {}, '백업'),
+    h('p', { class: 'hint' }, '암호화된 백업 파일은 마스터 비밀번호 없이는 열 수 없습니다.'),
     h('div', { class: 'acts' },
-      h('button', { class: 'pri', onclick: () => {
+      h('button', { class: 'sm', onclick: () => {
         const blob = new Blob([localStorage.getItem(STORE)], { type: 'application/json' });
         const a = h('a', { href: URL.createObjectURL(blob), download: `vault-backup-${new Date().toISOString().slice(0, 10)}.json` });
         document.body.append(a); a.click(); a.remove(); toast('백업 파일 저장됨');
-      } }, '암호화 백업 내보내기'),
-      h('button', { onclick: () => file.click() }, '백업에서 복원'),
-      file),
-    h('div', { class: 'acts', style: 'margin-top:16px' }, h('button', { onclick: () => m.remove() }, '닫기'))
-  ));
+      } }, '백업 내보내기'),
+      h('button', { class: 'sm', onclick: () => file.click() }, '백업에서 복원'), file));
+
+  const m = h('div', { class: 'modal' }, h('div', { class: 'sheet' },
+    h('h2', { style: 'font-size:20px' }, '설정'), bioSec, h('hr', { style: 'border:0;border-top:1px solid var(--line);margin:16px 0' }),
+    syncSec, h('hr', { style: 'border:0;border-top:1px solid var(--line);margin:16px 0' }), bak,
+    h('div', { class: 'acts', style: 'margin-top:18px' }, h('button', { onclick: () => m.remove() }, '닫기'))));
   document.body.append(m);
 }
 
