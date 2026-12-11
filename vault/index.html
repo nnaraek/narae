@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f172a">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src https://*.supabase.co; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src https://upklxorjxfiljuwlnthj.supabase.co; base-uri 'none'; form-action 'none'">
 <title>비밀번호 금고</title>
 <style>
 :root{--bg:#0f172a;--card:#1e293b;--line:#334155;--tx:#e2e8f0;--mut:#94a3b8;--ac:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444}
@@ -99,7 +99,7 @@ let idleTimer = null, clipTimer = null;
 
 const BIO = 'vault.bio';
 // 서버 설정(공개해도 되는 값): 비어 있으면 동기화 기능이 꺼집니다.
-const SYNC = { url: '', key: '' };
+const SYNC = { url: 'https://upklxorjxfiljuwlnthj.supabase.co', key: 'sb_publishable_wj9ItQdv5tD_gF8Xrz0CFA_4m_yumu8' };
 
 async function saveLocal() {
   const blob = await seal(key, vault);
