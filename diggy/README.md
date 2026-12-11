@@ -27,3 +27,12 @@ npx tsc --noEmit && npx expo lint
 ## 알려진 한계 (v1)
 - 첨부 PDF는 이 기기에만 저장 (동기화 안 됨)
 - 생체인증/알림은 실기기에서 확인 필요
+
+## EAS 개발 빌드
+```bash
+npm i -g eas-cli && eas login
+cd diggy && eas init                         # app.json 에 projectId 기록
+eas build --profile development --platform android   # APK 링크가 나옴 → 폰에서 설치
+npx expo start --dev-client                  # 설치한 앱에서 접속
+```
+iOS 는 Apple Developer 계정이 필요합니다 (`--platform ios`, 기기 등록은 `eas device:create`).
